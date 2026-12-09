@@ -42,12 +42,15 @@ class HumanController(Controller):
         self.ask = input_fn
 
     def _yn(self, prompt):
-        return self.ask(prompt + " [y/n] ").strip().lower().startswith("y")
+        try:
+            return self.ask(prompt + " [y/n] ").strip().lower().startswith("y")
+        except EOFError:
+            return False
 
     def _int(self, prompt, default=0):
         try:
             return int(self.ask(prompt).strip())
-        except ValueError:
+        except (ValueError, EOFError):
             return default
 
     def wants_to_buy(self, game, player, idx):
@@ -57,11 +60,14 @@ class HumanController(Controller):
     def bid(self, game, player, idx, current_bid):
         b = self._int("%s: bid on %s (current $%d, you have $%d, 0 to pass): " % (
             player.name, SQUARES[idx]["name"], current_bid, player.cash))
-        return b if b > current_bid else 0
+        return b if current_bid < b <= player.cash else 0
 
     def jail_action(self, game, player):
         opts = "(p)ay $50, (r)oll" + (", (c)ard" if player.jail_cards else "")
-        a = self.ask("%s is in jail: %s? " % (player.name, opts)).strip().lower()
+        try:
+            a = self.ask("%s is in jail: %s? " % (player.name, opts)).strip().lower()
+        except EOFError:
+            return "roll"
         return {"p": "pay", "c": "card"}.get(a[:1], "roll")
 
     def raise_funds(self, game, player, needed):
@@ -91,8 +97,11 @@ class HumanController(Controller):
         while True:
             if forced is not None and player.cash >= forced:
                 return
-            c = self.ask("[%s $%d] (b)uild (s)ell (m)ortgage (u)nmortgage (t)rade "
-                         "(i)nfo (d)one: " % (player.name, player.cash)).strip().lower()[:1]
+            try:
+                c = self.ask("[%s $%d] (b)uild (s)ell (m)ortgage (u)nmortgage (t)rade "
+                             "(i)nfo (d)one: " % (player.name, player.cash)).strip().lower()[:1]
+            except EOFError:
+                return
             if c in ("d", ""):
                 return
             if c == "i":
@@ -126,9 +135,14 @@ class HumanController(Controller):
             return
         o = others[n]
         parse = lambda s: [int(x) for x in s.replace(",", " ").split() if x.isdigit()]
+        try:
+            give_s = self.ask("Squares you give (numbers): ")
+            get_s = self.ask("Squares you get (numbers): ")
+        except EOFError:
+            return
         t = Trade(player, o,
-                  give_props=parse(self.ask("Squares you give (numbers): ")),
-                  get_props=parse(self.ask("Squares you get (numbers): ")),
+                  give_props=parse(give_s),
+                  get_props=parse(get_s),
                   give_cash=self._int("Cash you give: "), get_cash=self._int("Cash you get: "),
                   give_cards=self._int("Jail cards you give: "), get_cards=self._int("Jail cards you get: "))
         err = game.trade_error(t)
@@ -148,7 +162,10 @@ def build_game(args, output):
     players = []
     for k in range(n):
         if k < n - n_ai:
-            name = input("Name for player %d: " % (k + 1)).strip() or "Player%d" % (k + 1)
+            try:
+                name = input("Name for player %d: " % (k + 1)).strip() or "Player%d" % (k + 1)
+            except EOFError:
+                name = "Player%d" % (k + 1)
             players.append(Player(name, HumanController()))
         else:
             players.append(Player("AI-%d" % (k + 1), AIController(reserve=100 + 50 * (k % 3))))

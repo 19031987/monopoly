@@ -487,6 +487,48 @@ class SimulationTests(unittest.TestCase):
             cli.main(["--simulate", "--players", "3", "--seed", "5", "--quiet"])
         self.assertIn("Winner:", buf.getvalue())
 
+    def test_ai_proposes_mutual_monopoly_swap(self):
+        a = Player("A", AIController())
+        b = Player("B", AIController())
+        g = Game([a, b], seed=1)
+        # A has Brown 1 + Light Blue 6; B has Brown 3 + Light Blue 8, 9
+        give(g, a, 1, 6)
+        give(g, b, 3, 8, 9)
+        a.controller.manage(g, a)
+        self.assertTrue(g.has_monopoly(a, "brown"))
+        self.assertTrue(g.has_monopoly(b, "light_blue"))
+
+    def test_ai_games_finish_decisively(self):
+        for seed in range(10):
+            ps = [Player("AI%d" % i, AIController(reserve=100 + 50 * (i % 3))) for i in range(4)]
+            g = Game(ps, seed=seed)
+            winner = g.play(max_turns=2000)
+            self.assertLess(g.turn_count, 2000)
+            self.assertEqual(len(g.active_players()), 1)
+            self.assertIs(winner, g.active_players()[0])
+
+    def test_human_controller_eof_graceful(self):
+        def eof(_prompt=""):
+            raise EOFError
+        hc = cli.HumanController(input_fn=eof)
+        g, (a, b) = make()
+        a.controller = hc
+        self.assertFalse(hc.wants_to_buy(g, a, 1))
+        self.assertEqual(hc.bid(g, a, 1, 10), 0)
+        self.assertEqual(hc.jail_action(g, a), "roll")
+        hc.manage(g, a)
+        self.assertFalse(hc.respond_trade(g, a, Trade(b, a, give_cash=100)))
+
+    def test_interactive_game_completes_on_eof(self):
+        def eof(_prompt=""):
+            raise EOFError
+        human = Player("Human", cli.HumanController(input_fn=eof))
+        ai = Player("AI-1", AIController())
+        g = Game([human, ai], seed=7)
+        winner = g.play(max_turns=500)
+        self.assertIsNotNone(winner)
+        self.assertFalse(winner.bankrupt)
+
 
 if __name__ == "__main__":
     unittest.main()
