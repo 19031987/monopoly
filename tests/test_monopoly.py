@@ -529,6 +529,15 @@ class SimulationTests(unittest.TestCase):
         self.assertIsNotNone(winner)
         self.assertFalse(winner.bankrupt)
 
+    def test_web_game_session_ai_finishes(self):
+        from monopoly.web import GameSession
+        sess = GameSession(n_players=2, n_ai=2, seed=7)
+        sess.thread.join(timeout=10)
+        snap = sess.snapshot()
+        self.assertTrue(snap["finished"])
+        self.assertIsNotNone(snap["winner"])
+        self.assertEqual(len(snap["squares"]), 40)
+
 
 if __name__ == "__main__":
     unittest.main()

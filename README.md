@@ -1,3 +1,13 @@
+---
+title: Monopoly
+emoji: 🎲
+colorFrom: green
+colorTo: blue
+sdk: docker
+app_port: 7860
+pinned: false
+---
+
 # Monopoly (Python 3, standard library only)
 
 A complete, playable standard Monopoly: 40-square US board, 2-8 players, human and AI players,
@@ -11,6 +21,7 @@ bankruptcy and a winner.
 - `monopoly/engine.py` – rules engine (`Game`, `Player`, `Trade`, `Controller`); no console I/O
 - `monopoly/ai.py`     – `AIController` computer player
 - `monopoly/cli.py`    – terminal interface (`HumanController`, argument parsing)
+- `monopoly/web.py`    – web UI and HTTP server (`python3 app.py`)
 - `tests/test_monopoly.py` – unit tests (unittest)
 
 ## Run
