@@ -538,6 +538,166 @@ class SimulationTests(unittest.TestCase):
         self.assertIsNotNone(snap["winner"])
         self.assertEqual(len(snap["squares"]), 40)
 
+    def test_cli_ai_validation(self):
+        with self.assertRaises(SystemExit) as cm1:
+            cli.main(["--players", "2", "--ai", "-1"])
+        self.assertIn("--ai must be between 0 and --players", str(cm1.exception))
+        with self.assertRaises(SystemExit) as cm2:
+            cli.main(["--players", "2", "--ai", "5"])
+        self.assertIn("--ai must be between 0 and --players", str(cm2.exception))
+
+
+class WebTests(unittest.TestCase):
+    def test_snapshot_lightblue_and_darkblue_colors(self):
+        from monopoly.web import GROUP_COLORS, GameSession
+        sess = GameSession(n_players=2, n_ai=2, seed=1)
+        sess.thread.join(timeout=10)
+        snap = sess.snapshot()
+        by_idx = {sq["index"]: sq for sq in snap["squares"]}
+        self.assertEqual(by_idx[6]["group"], "lightblue")
+        self.assertEqual(by_idx[6]["color"], GROUP_COLORS["lightblue"])
+        self.assertTrue(by_idx[6]["color"])
+        self.assertEqual(by_idx[39]["group"], "darkblue")
+        self.assertEqual(by_idx[39]["color"], GROUP_COLORS["darkblue"])
+        self.assertTrue(by_idx[39]["color"])
+
+    def test_session_stop_unblocks_waiting_controller(self):
+        import time
+        from monopoly.web import GameSession
+        sess = GameSession(n_players=2, n_ai=1, seed=1)
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with sess.lock:
+                if sess.reply_event is not None:
+                    break
+            time.sleep(0.01)
+        self.assertIsNotNone(sess.reply_event)
+        sess.stop()
+        sess.thread.join(timeout=5)
+        self.assertFalse(sess.thread.is_alive())
+        self.assertTrue(sess.snapshot()["finished"])
+
+    def test_web_trade_with_jail_cards(self):
+        import threading
+        import time
+        from monopoly.web import GameSession, WebController
+
+        class AcceptTrade(Controller):
+            def respond_trade(self, game, player, trade):
+                return True
+
+        sess = GameSession(n_players=2, n_ai=2, seed=1)
+        sess.thread.join(timeout=10)
+        sess.stopped = False
+
+        a = Player("You", WebController(sess))
+        b = Player("Partner", AcceptTrade())
+        a.jail_cards = 2
+        b.jail_cards = 1
+        g = Game([a, b], seed=1)
+
+        t = threading.Thread(target=a.controller.manage, args=(g, a), daemon=True)
+        t.start()
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with sess.lock:
+                if sess.reply_event is not None:
+                    break
+            time.sleep(0.01)
+
+        self.assertTrue(sess.submit_action({
+            "action": "trade",
+            "trade": {
+                "partner": "Partner",
+                "give_props": [],
+                "get_props": [],
+                "give_cash": 0,
+                "get_cash": 0,
+                "give_cards": 1,
+                "get_cards": 0,
+            },
+        }))
+
+        deadline = time.time() + 5.0
+        while time.time() < deadline:
+            with sess.lock:
+                if sess.reply_event is not None:
+                    break
+            time.sleep(0.01)
+        self.assertTrue(sess.submit_action({"action": "done"}))
+        t.join(timeout=5)
+        self.assertEqual(a.jail_cards, 1)
+        self.assertEqual(b.jail_cards, 2)
+
+    def test_http_400_validation(self):
+        import http.client
+        import json
+        import socket
+        import threading
+        from http.server import ThreadingHTTPServer
+        from monopoly.web import MonopolyHandler
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), MonopolyHandler)
+        port = server.server_address[1]
+        th = threading.Thread(target=server.serve_forever, daemon=True)
+        th.start()
+        try:
+            # 1. Malformed JSON
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/new", body=b"{bad", headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            self.assertEqual(json.loads(resp.read())["error"], "invalid JSON")
+            conn.close()
+
+            # 2. Non-dict JSON
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("POST", "/api/new", body=b"[1, 2, 3]", headers={"Content-Type": "application/json"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 400)
+            resp.read()
+            conn.close()
+
+            # 3. Negative Content-Length via raw socket
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+                sock.sendall(
+                    b"POST /api/new HTTP/1.1\r\n"
+                    b"Host: localhost\r\n"
+                    b"Content-Length: -5\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                raw = b""
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    raw += chunk
+                self.assertIn(b"400", raw.split(b"\r\n", 1)[0])
+
+            # 4. Invalid /api/new params
+            for bad_body in (
+                {"players": 1, "ai": 0},
+                {"players": 9, "ai": 0},
+                {"players": "abc", "ai": 0},
+                {"players": 4, "ai": 5},
+                {"players": 4, "ai": -1},
+                {"players": 4, "ai": 3, "seed": "not_int"},
+            ):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(
+                    "POST",
+                    "/api/new",
+                    body=json.dumps(bad_body).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                resp = conn.getresponse()
+                self.assertEqual(resp.status, 400, f"Expected 400 for {bad_body}")
+                resp.read()
+                conn.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

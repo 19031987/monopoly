@@ -158,7 +158,9 @@ def build_game(args, output):
     n = args.players
     if not 2 <= n <= 8:
         raise SystemExit("--players must be between 2 and 8")
-    n_ai = n if args.simulate else min(args.ai, n)
+    if not args.simulate and not 0 <= args.ai <= n:
+        raise SystemExit("--ai must be between 0 and --players")
+    n_ai = n if args.simulate else args.ai
     players = []
     for k in range(n):
         if k < n - n_ai:

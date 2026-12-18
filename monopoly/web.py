@@ -13,13 +13,13 @@ from .engine import Controller, Game, Player, Trade
 
 GROUP_COLORS = {
     "brown": "#8b4513",
-    "light_blue": "#87ceeb",
+    "lightblue": "#87ceeb",
     "pink": "#d81b60",
     "orange": "#ef6c00",
     "red": "#d32f2f",
     "yellow": "#fbc02d",
     "green": "#2e7d32",
-    "dark_blue": "#1565c0",
+    "darkblue": "#1565c0",
     "railroad": "#37474f",
     "utility": "#546e7a",
 }
@@ -36,6 +36,8 @@ class WebController(Controller):
     def _ask(self, prompt_type, message, extra=None):
         ev = threading.Event()
         with self.session.lock:
+            if self.session.stopped:
+                raise SystemExit("Game stopped")
             self.session.pending = {
                 "type": prompt_type,
                 "message": message,
@@ -122,6 +124,7 @@ class WebController(Controller):
                 "manage",
                 msg,
                 {
+                    "player": player.name,
                     "forced": forced,
                     "buildable": buildable,
                     "sellable": sellable,
@@ -129,36 +132,62 @@ class WebController(Controller):
                     "unmortgageable": unmortgageable,
                 },
             )
-            act = (res or {}).get("action", "done")
-            idx = (res or {}).get("square")
+            if not isinstance(res, dict):
+                return
+            act = res.get("action", "done")
+            raw_idx = res.get("square")
+            sq_idx = None
+            if raw_idx is not None and not isinstance(raw_idx, bool):
+                try:
+                    sq_idx = int(raw_idx)
+                except (TypeError, ValueError):
+                    sq_idx = None
+                if sq_idx is not None and not (0 <= sq_idx < len(SQUARES)):
+                    sq_idx = None
             if act == "done":
                 return
-            elif act == "build" and forced is None and idx is not None:
-                game.build(player, int(idx))
-            elif act == "sell" and idx is not None:
-                game.sell_building(player, int(idx))
-            elif act == "mortgage" and idx is not None:
-                game.mortgage(player, int(idx))
-            elif act == "unmortgage" and forced is None and idx is not None:
-                game.unmortgage(player, int(idx))
+            elif act == "build" and forced is None and sq_idx is not None:
+                game.build(player, sq_idx)
+            elif act == "sell" and sq_idx is not None:
+                game.sell_building(player, sq_idx)
+            elif act == "mortgage" and sq_idx is not None:
+                game.mortgage(player, sq_idx)
+            elif act == "unmortgage" and forced is None and sq_idx is not None:
+                game.unmortgage(player, sq_idx)
             elif act == "trade" and forced is None:
-                td = (res or {}).get("trade") or {}
-                partner_name = td.get("partner")
-                partner = next((p for p in game.active_players() if p.name == partner_name), None)
-                if partner:
-                    t = Trade(
-                        player,
-                        partner,
-                        give_props=[int(x) for x in td.get("give_props", [])],
-                        get_props=[int(x) for x in td.get("get_props", [])],
-                        give_cash=int(td.get("give_cash", 0) or 0),
-                        get_cash=int(td.get("get_cash", 0) or 0),
+                td = res.get("trade")
+                if isinstance(td, dict):
+                    partner_name = td.get("partner")
+                    partner = next(
+                        (p for p in game.active_players() if p is not player and p.name == partner_name),
+                        None,
                     )
-                    err = game.trade_error(t)
-                    if err:
-                        game.say(f"Invalid trade: {err}")
-                    else:
-                        game.propose_trade(t)
+                    if partner:
+                        try:
+                            give_props = [int(x) for x in (td.get("give_props") or [])]
+                            get_props = [int(x) for x in (td.get("get_props") or [])]
+                            give_cash = int(td.get("give_cash", 0) or 0)
+                            get_cash = int(td.get("get_cash", 0) or 0)
+                            give_cards = int(td.get("give_cards", 0) or 0)
+                            get_cards = int(td.get("get_cards", 0) or 0)
+                        except (TypeError, ValueError):
+                            game.say("Invalid trade parameters")
+                        else:
+                            t = Trade(
+                                player,
+                                partner,
+                                give_props=give_props,
+                                get_props=get_props,
+                                give_cash=give_cash,
+                                get_cash=get_cash,
+                                give_cards=give_cards,
+                                get_cards=get_cards,
+                            )
+                            err = game.trade_error(t)
+                            if err:
+                                game.say(f"Invalid trade: {err}")
+                            else:
+                                game.propose_trade(t)
 
 
 class GameSession:
@@ -212,6 +241,15 @@ class GameSession:
                 ev.set()
                 return True
             return False
+
+    def stop(self):
+        with self.lock:
+            self.stopped = True
+            self.pending = None
+            if self.reply_event is not None:
+                ev = self.reply_event
+                self.reply_event = None
+                ev.set()
 
     def snapshot(self):
         with self.lock:
@@ -452,6 +490,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <option value="2">2</option>
         <option value="3">3</option>
         <option value="4" selected>4</option>
+        <option value="5">5</option>
+        <option value="6">6</option>
+        <option value="7">7</option>
+        <option value="8">8</option>
       </select>
     </label>
     <label>Mode
@@ -493,6 +535,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 let gameId = null;
 let pollTimer = null;
+let lastActionKey = null;
+let lastBoardKey = null;
 
 function gridPos(idx) {
   if (idx <= 10) return { row: 11, col: 11 - idx };
@@ -516,6 +560,8 @@ async function startNewGame() {
   });
   const data = await resp.json();
   gameId = data.game_id;
+  lastActionKey = null;
+  lastBoardKey = null;
   render(data.state);
   if (pollTimer) clearInterval(pollTimer);
   pollTimer = setInterval(fetchState, 450);
@@ -544,11 +590,24 @@ async function sendAction(payload) {
 }
 
 function render(state) {
-  document.getElementById("turnBadge").textContent =
-    `Turn ${state.turn_count} | Dice: ${state.last_roll[0]}+${state.last_roll[1]}`;
+  const boardKey = JSON.stringify({
+    t: state.turn_count,
+    r: state.last_roll,
+    f: state.finished,
+    h: state.houses_left,
+    ho: state.hotels_left,
+    l: state.logs.length,
+    p: state.players.map(p => [p.cash, p.position, p.in_jail, p.bankrupt, p.jail_cards]),
+    o: state.squares.map(s => [s.owner_idx, s.houses, s.mortgaged]),
+  });
 
-  const boardEl = document.getElementById("board");
-  boardEl.querySelectorAll(".sq").forEach(el => el.remove());
+  if (boardKey !== lastBoardKey) {
+    lastBoardKey = boardKey;
+    document.getElementById("turnBadge").textContent =
+      `Turn ${state.turn_count} | Dice: ${state.last_roll[0]}+${state.last_roll[1]}`;
+
+    const boardEl = document.getElementById("board");
+    boardEl.querySelectorAll(".sq").forEach(el => el.remove());
 
   for (const sq of state.squares) {
     const cell = document.createElement("div");
@@ -629,12 +688,22 @@ function render(state) {
     const right = document.createElement("span");
     const status = sq.mortgaged ? " [M]" : (sq.houses ? (sq.houses === 5 ? " [Hotel]" : ` [${sq.houses}H]`) : "");
     right.textContent = sq.owner + status;
-    item.appendChild(left);
-    item.appendChild(right);
-    propList.appendChild(item);
+      item.appendChild(left);
+      item.appendChild(right);
+      propList.appendChild(item);
+    }
+
+    // Logs
+    const logEl = document.getElementById("logBox");
+    logEl.textContent = state.logs.join("\n");
+    logEl.scrollTop = logEl.scrollHeight;
   }
 
-  // Action box
+  // Action box (only rebuild when finished/winner/pending changes)
+  const actionKey = JSON.stringify({ finished: state.finished, winner: state.winner, pending: state.pending });
+  if (actionKey === lastActionKey) return;
+  lastActionKey = actionKey;
+
   const box = document.getElementById("actionBox");
   box.innerHTML = "";
   if (state.finished) {
@@ -692,7 +761,9 @@ function render(state) {
     } else if (p.type === "trade_offer") {
       const det = document.createElement("div");
       det.style.fontSize = "0.8rem";
-      det.textContent = `Receive: ${p.give_props.join(", ") || "none"} + $${p.give_cash} | Give: ${p.get_props.join(", ") || "none"} + $${p.get_cash}`;
+      const giveCards = p.give_cards ? ` + ${p.give_cards} jail card(s)` : "";
+      const getCards = p.get_cards ? ` + ${p.get_cards} jail card(s)` : "";
+      det.textContent = `Receive: ${p.give_props.join(", ") || "none"} + $${p.give_cash}${giveCards} | Give: ${p.get_props.join(", ") || "none"} + $${p.get_cash}${getCards}`;
       box.appendChild(det);
       const b1 = document.createElement("button");
       b1.className = "success"; b1.textContent = "Accept";
@@ -728,14 +799,107 @@ function render(state) {
       done.textContent = p.forced !== null ? "Done / Bankrupt" : "End Turn";
       done.onclick = () => sendAction({ action: "done" });
       btns.appendChild(done);
+
+      if (p.forced === null) {
+        const others = state.players.filter(pl => !pl.bankrupt && pl.name !== p.player);
+        if (others.length) {
+          const tradeWrap = document.createElement("div");
+          tradeWrap.style.cssText = "margin-top:8px;padding-top:6px;border-top:1px solid #cbd5e1;font-size:0.78rem;";
+          const title = document.createElement("div");
+          title.innerHTML = "<strong>Propose Trade</strong>";
+          tradeWrap.appendChild(title);
+
+          const row1 = document.createElement("div");
+          row1.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px;";
+          const partnerSel = document.createElement("select");
+          partnerSel.className = "manage-select";
+          for (const pl of others) {
+            const opt = document.createElement("option");
+            opt.value = pl.name;
+            opt.textContent = `${pl.name} ($${pl.cash})`;
+            partnerSel.appendChild(opt);
+          }
+
+          const givePropsSel = document.createElement("select");
+          givePropsSel.multiple = true;
+          givePropsSel.size = 3;
+          givePropsSel.className = "manage-select";
+          for (const sq of state.squares) {
+            if (sq.owner === p.player) {
+              const opt = document.createElement("option");
+              opt.value = sq.index;
+              opt.textContent = `${sq.index}: ${sq.name}`;
+              givePropsSel.appendChild(opt);
+            }
+          }
+
+          const getPropsSel = document.createElement("select");
+          getPropsSel.multiple = true;
+          getPropsSel.size = 3;
+          getPropsSel.className = "manage-select";
+          const refreshGetProps = () => {
+            getPropsSel.innerHTML = "";
+            for (const sq of state.squares) {
+              if (sq.owner === partnerSel.value) {
+                const opt = document.createElement("option");
+                opt.value = sq.index;
+                opt.textContent = `${sq.index}: ${sq.name}`;
+                getPropsSel.appendChild(opt);
+              }
+            }
+          };
+          partnerSel.onchange = refreshGetProps;
+          refreshGetProps();
+
+          const giveCashInp = document.createElement("input");
+          giveCashInp.type = "number"; giveCashInp.min = "0"; giveCashInp.value = "0"; giveCashInp.style.width = "64px";
+          const getCashInp = document.createElement("input");
+          getCashInp.type = "number"; getCashInp.min = "0"; getCashInp.value = "0"; getCashInp.style.width = "64px";
+          const giveCardsInp = document.createElement("input");
+          giveCardsInp.type = "number"; giveCardsInp.min = "0"; giveCardsInp.value = "0"; giveCardsInp.style.width = "48px";
+          const getCardsInp = document.createElement("input");
+          getCardsInp.type = "number"; getCardsInp.min = "0"; getCardsInp.value = "0"; getCardsInp.style.width = "48px";
+
+          const tradeBtn = document.createElement("button");
+          tradeBtn.className = "success";
+          tradeBtn.textContent = "Propose Trade";
+          tradeBtn.onclick = () => sendAction({
+            action: "trade",
+            trade: {
+              partner: partnerSel.value,
+              give_props: Array.from(givePropsSel.selectedOptions).map(o => parseInt(o.value, 10)),
+              get_props: Array.from(getPropsSel.selectedOptions).map(o => parseInt(o.value, 10)),
+              give_cash: parseInt(giveCashInp.value, 10) || 0,
+              get_cash: parseInt(getCashInp.value, 10) || 0,
+              give_cards: parseInt(giveCardsInp.value, 10) || 0,
+              get_cards: parseInt(getCardsInp.value, 10) || 0,
+            },
+          });
+
+          const lbl = (txt, el) => {
+            const s = document.createElement("label");
+            s.style.cssText = "display:flex;align-items:center;gap:3px;";
+            s.textContent = txt + " ";
+            s.appendChild(el);
+            return s;
+          };
+          row1.append(
+            lbl("Partner:", partnerSel),
+            lbl("Give props:", givePropsSel),
+            lbl("Get props:", getPropsSel),
+            lbl("Give $:", giveCashInp),
+            lbl("Get $:", getCashInp),
+            lbl("Give cards:", giveCardsInp),
+            lbl("Get cards:", getCardsInp),
+            tradeBtn
+          );
+          tradeWrap.appendChild(row1);
+          box.appendChild(tradeWrap);
+        }
+      }
     }
     box.appendChild(btns);
   }
-
-  // Logs
-  const logEl = document.getElementById("logBox");
-  logEl.textContent = state.logs.join("\n");
-  logEl.scrollTop = logEl.scrollHeight;
 }
 
 document.getElementById("newGameBtn").addEventListener("click", startNewGame);
@@ -758,10 +922,22 @@ class MonopolyHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _read_json(self):
-        length = int(self.headers.get("Content-Length", "0") or 0)
+        raw_len = self.headers.get("Content-Length", "0")
+        try:
+            length = int(raw_len or 0)
+        except ValueError:
+            raise ValueError("invalid Content-Length")
+        if length < 0:
+            raise ValueError("invalid Content-Length")
         if not length:
             return {}
-        return json.loads(self.rfile.read(length).decode("utf-8"))
+        try:
+            data = json.loads(self.rfile.read(length).decode("utf-8"))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise ValueError("invalid JSON")
+        if not isinstance(data, dict):
+            raise ValueError("JSON body must be an object")
+        return data
 
     def do_GET(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -786,19 +962,48 @@ class MonopolyHandler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parsed = urllib.parse.urlparse(self.path)
-        data = self._read_json()
+        try:
+            data = self._read_json()
+        except ValueError as e:
+            self._send_json(400, {"error": str(e)})
+            return
         if parsed.path == "/api/new":
+            raw_players = data.get("players", 4)
+            raw_ai = data.get("ai", 3)
+            raw_seed = data.get("seed")
+            human_name = data.get("human_name", "You")
+            if isinstance(raw_players, bool) or isinstance(raw_ai, bool) or isinstance(raw_seed, bool):
+                self._send_json(400, {"error": "invalid parameter type"})
+                return
+            try:
+                n_players = int(raw_players)
+                n_ai = int(raw_ai)
+                seed = None if raw_seed is None else int(raw_seed)
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "invalid numeric parameter"})
+                return
+            if not 2 <= n_players <= 8:
+                self._send_json(400, {"error": "players must be between 2 and 8"})
+                return
+            if not 0 <= n_ai <= n_players:
+                self._send_json(400, {"error": "ai must be between 0 and players"})
+                return
+            if not isinstance(human_name, str) or not human_name.strip():
+                human_name = "You"
             sess = GameSession(
-                n_players=data.get("players", 4),
-                n_ai=data.get("ai", 3),
-                seed=data.get("seed"),
-                human_name=data.get("human_name", "You"),
+                n_players=n_players,
+                n_ai=n_ai,
+                seed=seed,
+                human_name=human_name,
             )
+            oldest_sess = None
             with SESSIONS_LOCK:
                 if len(SESSIONS) > 50:
                     oldest = next(iter(SESSIONS))
-                    SESSIONS.pop(oldest, None)
+                    oldest_sess = SESSIONS.pop(oldest, None)
                 SESSIONS[sess.id] = sess
+            if oldest_sess is not None:
+                oldest_sess.stop()
             self._send_json(200, {"game_id": sess.id, "state": sess.snapshot()})
         elif parsed.path == "/api/action":
             gid = data.get("game_id")
